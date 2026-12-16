@@ -49,7 +49,7 @@ var (
 	_ bridgev2.MembershipHandlingNetworkAPI   = (*SlackClient)(nil)
 )
 
-func (s *SlackClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.MatrixMessage) (*bridgev2.MatrixMessageResponse, error) {
+func (s *SlackClient) handleMatrixMessage(ctx context.Context, msg *bridgev2.MatrixMessage) (*bridgev2.MatrixMessageResponse, error) {
 	if s.Client == nil {
 		return nil, bridgev2.ErrNotLoggedIn
 	}

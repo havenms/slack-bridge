@@ -23,6 +23,7 @@ import (
 	"maunium.net/go/mautrix"
 	"maunium.net/go/mautrix/bridgev2"
 
+	"go.mau.fi/mautrix-slack/pkg/commsync"
 	"go.mau.fi/mautrix-slack/pkg/connector/slackdb"
 	"go.mau.fi/mautrix-slack/pkg/msgconv"
 )
@@ -49,6 +50,7 @@ func (s *SlackConnector) Init(bridge *bridgev2.Bridge) {
 	s.DB = slackdb.New(bridge.DB.Database, bridge.Log.With().Str("db_section", "slack").Logger())
 	s.MsgConv = msgconv.New(bridge, s.DB)
 	bridge.Config.PersonalFilteringSpaces = false
+	commsync.Prepare(bridge)
 }
 
 func (s *SlackConnector) SetMaxFileSize(maxSize int64) {
@@ -61,6 +63,7 @@ func (s *SlackConnector) SetUseDirectMedia() {
 }
 
 func (s *SlackConnector) Start(ctx context.Context) error {
+	commsync.RegisterRoutes(s.br)
 	return s.DB.Upgrade(ctx)
 }
 
