@@ -78,6 +78,7 @@ func (s *SlackClient) HandleSlackEvent(ctx context.Context, rawEvt any) {
 	case *slack.ConnectedEvent:
 		log.Debug().Msg("Connected to websocket, waiting for hello event")
 	case *slack.DisconnectedEvent:
+		s.noteSocketDown()
 		omitBridgeState := s.UserLogin.BridgeState.GetPrevUnsent().StateEvent == status.StateBadCredentials
 		if evt.Intentional {
 			log.Debug().Bool("intentional", evt.Intentional).Err(evt.Cause).Msg("Disconnected from Slack")
@@ -107,6 +108,7 @@ func (s *SlackClient) HandleSlackEvent(ctx context.Context, rawEvt any) {
 			Bool("resume", evt.Resume).
 			Msg("Received hello event from websocket (now really connected)")
 		s.UserLogin.BridgeState.Send(status.BridgeState{StateEvent: status.StateConnected})
+		s.noteSocketUp()
 		if reconnected && !evt.Resume {
 			s.unpostedAssistantThreads.Clear()
 			go s.catchUpAfterReconnect(ctx)

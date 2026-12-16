@@ -41,6 +41,7 @@ import (
 	"maunium.net/go/mautrix/bridgev2/status"
 	"maunium.net/go/mautrix/id"
 
+	"go.mau.fi/mautrix-slack/pkg/commsync"
 	"go.mau.fi/mautrix-slack/pkg/msgconv"
 	"go.mau.fi/mautrix-slack/pkg/slackid"
 )
@@ -68,9 +69,9 @@ const slackMaxRetries = 5
 
 const maxServerErrorConnectAttempts = 10
 
-var slackHTTPClient = &http.Client{
-	CheckRedirect: slackCheckRedirect,
-}
+// slackHTTPTimeout bounds one Slack API request. Upstream used no timeout;
+// a request through CommSync Link must end when the computer goes away.
+const slackHTTPTimeout = 2 * time.Minute
 
 func isSlackFileURL(u *url.URL) bool {
 	return u != nil && u.Scheme == "https" && (u.Host == "files.slack.com" || u.Host == "files-origin.slack.com")
@@ -97,9 +98,9 @@ func slackCheckRedirect(req *http.Request, via []*http.Request) error {
 	return nil
 }
 
-func makeSlackClient(log *zerolog.Logger, token, cookieToken, appToken string) *slack.Client {
+func makeSlackClient(log *zerolog.Logger, link http.RoundTripper, token, cookieToken, appToken string) *slack.Client {
 	options := []slack.Option{
-		slack.OptionHTTPClient(slackHTTPClient),
+		slack.OptionHTTPClient(commsync.NewLinkClient(link, slackHTTPTimeout, slackCheckRedirect)),
 		slack.OptionLog(slackgoZerolog{Logger: log.With().Str("component", "slackgo").Logger()}),
 		slack.OptionDebug(log.GetLevel() == zerolog.TraceLevel),
 		slack.OptionRetry(slackMaxRetries),
@@ -116,7 +117,8 @@ func (s *SlackConnector) LoadUserLogin(ctx context.Context, login *bridgev2.User
 	teamID, userID := slackid.ParseUserLoginID(login.ID)
 	meta := login.Metadata.(*slackid.UserLoginMetadata)
 	var sc *SlackClient
-	if meta.Token == "" {
+	link := s.linkOf(meta)
+	if meta.Token == "" || meta.AppToken != "" || !isPersonToken(meta.Token) {
 		sc = &SlackClient{
 			Main:            s,
 			UserLogin:       login,
@@ -129,7 +131,7 @@ func (s *SlackConnector) LoadUserLogin(ctx context.Context, login *bridgev2.User
 			unpostedAssistantThreads: exsync.NewSet[string](),
 		}
 	} else {
-		client := makeSlackClient(&login.Log, meta.Token, meta.CookieToken, meta.AppToken)
+		client := makeSlackClient(&login.Log, link.Transport, meta.Token, meta.CookieToken, meta.AppToken)
 		sc = &SlackClient{
 			Main:       s,
 			UserLogin:  login,
@@ -150,7 +152,7 @@ func (s *SlackConnector) LoadUserLogin(ctx context.Context, login *bridgev2.User
 			unpostedAssistantThreads: exsync.NewSet[string](),
 		}
 		if sc.IsRealUser {
-			sc.RTM = client.NewRTM()
+			sc.RTM = client.NewRTM(slack.RTMOptionDialer(commsync.NewWebSocketDialer(link.Transport)))
 		} else {
 			log := login.Log.With().Str("component", "slackgo socketmode").Logger()
 			sc.SocketMode = socketmode.New(
@@ -166,6 +168,7 @@ func (s *SlackConnector) LoadUserLogin(ctx context.Context, login *bridgev2.User
 	if err != nil {
 		return fmt.Errorf("failed to get team portal: %w", err)
 	}
+	sc.initCommSync(link)
 	login.Client = sc
 	return nil
 }
@@ -218,6 +221,8 @@ type SlackClient struct {
 
 	nonAssistantThreads      *exsync.Set[string]
 	unpostedAssistantThreads *exsync.Set[string]
+
+	commsync commsyncState
 }
 
 var (
@@ -259,6 +264,9 @@ func (s *SlackClient) handleConnectError(ctx context.Context, err error, attempt
 		return false
 	}
 	zerolog.Ctx(ctx).Err(err).Msg("Failed to connect to Slack")
+	if s.handleLinkConnectError(err) {
+		return true
+	}
 	switch slackAPIErrorCode(err) {
 	case "invalid_auth", "not_authed":
 		s.invalidateSession(ctx, status.BridgeState{
@@ -325,6 +333,7 @@ func (s *SlackClient) Connect(ctx context.Context) {
 	if oldCancel := s.stopConnection.Swap(&cancel); oldCancel != nil {
 		(*oldCancel)()
 	}
+	s.startCommSync()
 	bootResp, err := s.boot(bootCtx, s.Client)
 	if err == nil {
 		s.connectAfterBoot(ctx, &cancel, bootResp)
@@ -344,6 +353,7 @@ func (s *SlackClient) retryConnect(ctx, bootCtx context.Context, cancel *context
 			Msg("Retrying Slack connection after delay")
 		select {
 		case <-time.After(delay):
+		case <-s.linkWoken():
 		case <-bootCtx.Done():
 			return
 		}
@@ -822,6 +832,7 @@ func (s *SlackClient) Disconnect() {
 }
 
 func (s *SlackClient) disconnect() {
+	s.stopCommSync()
 	if rtm := s.RTM; rtm != nil {
 		err := rtm.Disconnect()
 		if err != nil {
@@ -887,5 +898,5 @@ func (s *SlackClient) FillBridgeState(state status.BridgeState) status.BridgeSta
 	state.Info["slack_user_id"] = s.UserID
 	state.Info["slack_team_id"] = s.TeamID
 	state.Info["real_login_id"] = s.UserLogin.ID
-	return state
+	return s.fillCommSyncState(state)
 }

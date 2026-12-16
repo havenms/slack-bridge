@@ -37,6 +37,13 @@ type UserLoginMetadata struct {
 	Token       string `json:"token"`
 	CookieToken string `json:"cookie_token,omitempty"`
 	AppToken    string `json:"app_token,omitempty"`
+
+	// LinkLogin is the CommSync Link credential of the sign-in. Every Slack
+	// request of the login goes through the link with it.
+	LinkLogin string `json:"commsync_link_login,omitempty"`
+	// CommSyncSyncedUntilMS is the catch-up watermark: the start time of the
+	// last pass that read every changed conversation in full.
+	CommSyncSyncedUntilMS int64 `json:"commsync_synced_until_ms,omitempty"`
 }
 
 type MessageMetadata struct {
