@@ -18,7 +18,6 @@ package msgconv
 
 import (
 	"context"
-	"net"
 	"net/http"
 	"time"
 
@@ -28,6 +27,7 @@ import (
 	"maunium.net/go/mautrix/bridgev2/networkid"
 	"maunium.net/go/mautrix/id"
 
+	"go.mau.fi/mautrix-slack/pkg/commsync"
 	"go.mau.fi/mautrix-slack/pkg/connector/slackdb"
 	"go.mau.fi/mautrix-slack/pkg/msgconv/matrixfmt"
 	"go.mau.fi/mautrix-slack/pkg/msgconv/mrkdwn"
@@ -153,16 +153,9 @@ func (mc *MessageConverter) GetMentionedMessageURL(ctx context.Context, channelI
 func New(br *bridgev2.Bridge, db *slackdb.SlackDB) *MessageConverter {
 	mc := &MessageConverter{
 		Bridge: br,
-		HTTP: http.Client{
-			Transport: &http.Transport{
-				Proxy:                 http.ProxyFromEnvironment,
-				DialContext:           (&net.Dialer{Timeout: 10 * time.Second}).DialContext,
-				TLSHandshakeTimeout:   10 * time.Second,
-				ResponseHeaderTimeout: 20 * time.Second,
-				ForceAttemptHTTP2:     true,
-			},
-			Timeout: 60 * time.Second,
-		},
+		// Every download goes through the link of the login on the
+		// request context (commsync.ContextTransport).
+		HTTP: commsync.NewDownloadClient(60 * time.Second),
 
 		MaxFileSize: 50 * 1024 * 1024,
 		ServerName:  br.Matrix.ServerName(),

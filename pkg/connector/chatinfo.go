@@ -652,7 +652,7 @@ func (s *SlackClient) makeAvatar(avatarURL, slackAvatarHash string) *bridgev2.Av
 	return &bridgev2.Avatar{
 		ID: avatarID,
 		Get: func(ctx context.Context) ([]byte, error) {
-			return s.Main.downloadPlainFile(ctx, avatarURL, "avatar")
+			return s.Main.downloadPlainFile(s.withLink(ctx), avatarURL, "avatar")
 		},
 		Remove: avatarURL == "",
 	}

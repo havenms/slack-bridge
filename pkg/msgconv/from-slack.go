@@ -48,6 +48,7 @@ import (
 	"maunium.net/go/mautrix/event"
 	"maunium.net/go/mautrix/format"
 
+	"go.mau.fi/mautrix-slack/pkg/commsync"
 	"go.mau.fi/mautrix-slack/pkg/slackid"
 )
 
@@ -60,6 +61,7 @@ func (mc *MessageConverter) ToMatrix(
 ) *bridgev2.ConvertedMessage {
 	ctx = context.WithValue(ctx, contextKeyPortal, portal)
 	ctx = context.WithValue(ctx, contextKeySource, source)
+	ctx = commsync.WithLinkOf(ctx, source.Client)
 	client := source.Client.(SlackClientProvider).GetClient()
 	output := &bridgev2.ConvertedMessage{}
 	if msg.ThreadTimestamp != "" && msg.ThreadTimestamp != msg.Timestamp {
@@ -129,6 +131,7 @@ func (mc *MessageConverter) EditToMatrix(
 	origMsg *slack.Msg,
 	existing []*database.Message,
 ) (*bridgev2.ConvertedEdit, error) {
+	ctx = commsync.WithLinkOf(ctx, source.Client)
 	editTargetPart := existing[0]
 	if textPartIdx := slices.IndexFunc(existing, func(part *database.Message) bool { return part.PartID == "" }); textPartIdx >= 0 {
 		editTargetPart = existing[textPartIdx]

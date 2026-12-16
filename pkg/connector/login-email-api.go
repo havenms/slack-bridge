@@ -33,6 +33,8 @@ import (
 	"time"
 
 	"github.com/slack-go/slack"
+
+	"go.mau.fi/mautrix-slack/pkg/commsync"
 )
 
 const (
@@ -53,7 +55,9 @@ type slackLoginAPIClient struct {
 func newSlackLoginAPI() *slackLoginAPIClient {
 	jar, _ := cookiejar.New(nil)
 	return newSlackLoginAPIWithClient(
-		&http.Client{Jar: jar, Timeout: slackLoginDefaultRequestTime},
+		// CommSync offers no email login (GetLoginFlows): it refuses every
+		// request.
+		&http.Client{Jar: jar, Timeout: slackLoginDefaultRequestTime, Transport: commsync.Refusing},
 		slackLoginAPIBaseURL,
 		slackLoginAppBaseURL,
 	)

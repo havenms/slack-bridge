@@ -24,6 +24,7 @@ import (
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/database"
 
+	"go.mau.fi/mautrix-slack/pkg/commsync"
 	"go.mau.fi/mautrix-slack/pkg/slackid"
 )
 
@@ -64,7 +65,9 @@ func (s *SlackAppLogin) Cancel() {}
 
 func (s *SlackAppLogin) SubmitUserInput(ctx context.Context, input map[string]string) (*bridgev2.LoginStep, error) {
 	token, appToken := input["bot_token"], input["app_token"]
-	client := makeSlackClient(&s.User.Log, token, "", appToken)
+	// CommSync offers no app login (GetLoginFlows): its socket mode client
+	// dials Slack itself. The client refuses every request.
+	client := makeSlackClient(&s.User.Log, commsync.Refusing, token, "", appToken)
 	info, err := client.AuthTestContext(ctx)
 	if err != nil {
 		return nil, wrapSlackLoginError(err)

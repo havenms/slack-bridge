@@ -364,7 +364,7 @@ func (s *SlackClient) tryGetEmoji(ctx context.Context, shortcode string, ensureU
 		val, isImage, _ = s.tryGetEmoji(ctx, strings.TrimPrefix(dbEmoji.Value, "alias:"), ensureUploaded, false)
 	} else if ensureUploaded {
 		defer s.Main.DB.Emoji.WithLock(s.TeamID)()
-		dbEmoji.ImageMXC, err = s.Main.reuploadEmoji(ctx, s.Main.br.Bot, dbEmoji.Value)
+		dbEmoji.ImageMXC, err = s.Main.reuploadEmoji(s.withLink(ctx), s.Main.br.Bot, dbEmoji.Value)
 		if err != nil {
 			zerolog.Ctx(ctx).Err(err).
 				Str("shortcode", shortcode).

@@ -58,6 +58,10 @@ mute_channels_by_default: false
 # conversation discovery is limited to DMs and channel-scoped events are ignored.
 # Other Slack API responses may still include channel metadata, which is not bridged.
 dm_only: false
+# CommSync: the CommSync Link gateway. Every Slack request of a login goes
+# through the computer of the person who signed in. Plain http is for a
+# loopback address only. Empty: every Slack request fails.
+link_gateway_url: ""
 
 # Options for backfilling messages from Slack.
 backfill:

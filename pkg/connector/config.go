@@ -24,6 +24,8 @@ import (
 	"github.com/slack-go/slack"
 	up "go.mau.fi/util/configupgrade"
 	"gopkg.in/yaml.v3"
+
+	"go.mau.fi/mautrix-slack/pkg/commsync"
 )
 
 //go:embed example-config.yaml
@@ -40,6 +42,10 @@ type Config struct {
 	ParticipantSyncOnlyOnCreate bool `yaml:"participant_sync_only_on_create"`
 	MuteChannelsByDefault       bool `yaml:"mute_channels_by_default"`
 	DMOnly                      bool `yaml:"dm_only"`
+
+	// LinkGatewayURL is the CommSync Link gateway. Every Slack request of
+	// a login goes through it (pkg/commsync). Empty: every request fails.
+	LinkGatewayURL string `yaml:"link_gateway_url"`
 
 	Backfill BackfillConfig `yaml:"backfill"`
 
@@ -58,6 +64,9 @@ type umConfig Config
 func (c *Config) UnmarshalYAML(node *yaml.Node) error {
 	err := node.Decode((*umConfig)(c))
 	if err != nil {
+		return err
+	}
+	if err = commsync.ValidateGatewayURL(c.LinkGatewayURL); err != nil {
 		return err
 	}
 
@@ -136,5 +145,6 @@ func upgradeConfig(helper up.Helper) {
 	helper.Copy(up.Bool, "participant_sync_only_on_create")
 	helper.Copy(up.Bool, "mute_channels_by_default")
 	helper.Copy(up.Bool, "dm_only")
+	helper.Copy(up.Str, "link_gateway_url")
 	helper.Copy(up.Int, "backfill", "conversation_count")
 }
