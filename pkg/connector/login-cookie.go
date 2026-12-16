@@ -27,6 +27,7 @@ import (
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/database"
 
+	"go.mau.fi/mautrix-slack/pkg/commsync"
 	"go.mau.fi/mautrix-slack/pkg/slackid"
 )
 
@@ -35,22 +36,22 @@ const LoginStepIDAuthToken = "fi.mau.slack.login.enter_auth_token"
 const LoginStepIDComplete = "fi.mau.slack.login.complete"
 
 func (s *SlackConnector) GetLoginFlows() []bridgev2.LoginFlow {
+	// CommSync: the token flow only. CommSync Link's sign-in window answers
+	// its cookies step on the person's computer. The email flow needs a
+	// browser on the bridge for its captcha and its workspace sign-in, and
+	// the app flow is a bot, whose socket the link does not carry.
 	return []bridgev2.LoginFlow{{
-		Name:        msgFlowEmailName.Message(),
-		Description: msgFlowEmailDescription.Message(),
-		ID:          LoginFlowIDEmail,
-	}, {
 		Name:        msgFlowTokenName.Message(),
 		Description: msgFlowTokenDescription.Message(),
 		ID:          LoginFlowIDAuthToken,
-	}, {
-		Name:        msgFlowAppName.Message(),
-		Description: msgFlowAppDescription.Message(),
-		ID:          LoginFlowIDApp,
 	}}
 }
 
 func (s *SlackConnector) CreateLogin(ctx context.Context, user *bridgev2.User, flowID string) (bridgev2.LoginProcess, error) {
+	if flowID != LoginFlowIDAuthToken {
+		// CommSync: the token flow only (GetLoginFlows).
+		return nil, bridgev2.ErrInvalidLoginFlowID
+	}
 	switch flowID {
 	case LoginFlowIDEmail:
 		return &SlackEmailLogin{
@@ -60,6 +61,7 @@ func (s *SlackConnector) CreateLogin(ctx context.Context, user *bridgev2.User, f
 	case LoginFlowIDAuthToken:
 		return &SlackTokenLogin{
 			User: user,
+			Main: s,
 		}, nil
 	case LoginFlowIDApp:
 		return &SlackAppLogin{
@@ -72,6 +74,7 @@ func (s *SlackConnector) CreateLogin(ctx context.Context, user *bridgev2.User, f
 
 type SlackTokenLogin struct {
 	User *bridgev2.User
+	Main *SlackConnector
 }
 
 var _ bridgev2.LoginProcessCookies = (*SlackTokenLogin)(nil)
@@ -153,26 +156,47 @@ func (s *SlackTokenLogin) Start(ctx context.Context) (*bridgev2.LoginStep, error
 func (s *SlackTokenLogin) Cancel() {}
 
 func (s *SlackTokenLogin) SubmitCookies(ctx context.Context, input map[string]string) (*bridgev2.LoginStep, error) {
+	// CommSync: the field commsync_link_login carries the link credential.
+	// It never reaches Slack. The cookie field holds the helper's marker for
+	// the `d` cookie; the computer attaches the real cookie.
+	linkLogin := commsync.TakeLinkLogin(input)
 	token, cookieToken := input["auth_token"], input["cookie_token"]
 	if unescaped, err := url.PathUnescape(cookieToken); err == nil {
 		cookieToken = unescaped
 	}
-	client := makeSlackClient(&s.User.Log, token, cookieToken, "")
+	if !isPersonToken(token) {
+		return nil, wrapSlackLoginError(errNotPersonToken)
+	}
+	gatewayURL := ""
+	if s.Main != nil {
+		gatewayURL = s.Main.Config.LinkGatewayURL
+	}
+	client := makeSlackClient(&s.User.Log, commsync.LinkTransport(gatewayURL, linkLogin), token, cookieToken, "")
 	if err := client.FetchVersionData(ctx); err != nil {
 		zerolog.Ctx(ctx).Warn().Err(err).Msg("Failed to fetch version data")
 	}
 	info, err := client.ClientUserBootContext(ctx, time.Time{})
 	if err != nil {
+		if linkErr := commsync.LinkUnavailable(err); linkErr != nil {
+			return nil, linkErr
+		}
 		return nil, wrapSlackLoginError(err)
 	}
+	loginID := slackid.MakeUserLoginID(info.Team.ID, info.Self.ID)
+	if err = commsync.CheckLoginInUse(ctx, s.User.Bridge, loginID, s.User); err != nil {
+		return nil, err
+	}
+	meta := &slackid.UserLoginMetadata{
+		Email:       info.Self.Profile.Email,
+		Token:       token,
+		CookieToken: cookieToken,
+		LinkLogin:   linkLogin,
+	}
+	keepWatermark(ctx, s.User.Bridge, loginID, meta)
 	ul, err := s.User.NewLogin(ctx, &database.UserLogin{
-		ID:         slackid.MakeUserLoginID(info.Team.ID, info.Self.ID),
+		ID:         loginID,
 		RemoteName: fmt.Sprintf("%s - %s", info.Team.Name, info.Self.Profile.Email),
-		Metadata: &slackid.UserLoginMetadata{
-			Email:       info.Self.Profile.Email,
-			Token:       token,
-			CookieToken: cookieToken,
-		},
+		Metadata:   meta,
 	}, &bridgev2.NewLoginParams{
 		DeleteOnConflict:  true,
 		DontReuseExisting: false,

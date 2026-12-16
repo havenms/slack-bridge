@@ -75,23 +75,10 @@ func (f *fakeSlackEmailLoginAPI) SubmitTwoFactor(_ context.Context, _ *slackLogi
 	return f.token, f.cookieToken, f.submitTwoFactorErr
 }
 
-func TestSlackLoginFlowsPreferNativeEmail(t *testing.T) {
-	flows := (&SlackConnector{}).GetLoginFlows()
-	require.Len(t, flows, 3)
-	assert.Equal(t, LoginFlowIDEmail, flows[0].ID)
-	assert.Equal(t, LoginFlowIDAuthToken, flows[1].ID)
-	assert.Equal(t, LoginFlowIDApp, flows[2].ID)
-}
-
-func TestSlackLoginFlowsKeepEmailNativeAndTokenWebview(t *testing.T) {
+// CommSync offers the token flow only (commsync_test.go has the test of the
+// flow list). The token flow keeps its cookies step.
+func TestSlackLoginFlowsKeepTokenWebview(t *testing.T) {
 	connector := &SlackConnector{}
-
-	emailProcess, err := connector.CreateLogin(context.Background(), nil, LoginFlowIDEmail)
-	require.NoError(t, err)
-	emailStep, err := emailProcess.Start(context.Background())
-	require.NoError(t, err)
-	assert.Equal(t, bridgev2.LoginStepTypeUserInput, emailStep.Type)
-	assert.Nil(t, emailStep.CookiesParams)
 
 	tokenProcess, err := connector.CreateLogin(context.Background(), nil, LoginFlowIDAuthToken)
 	require.NoError(t, err)
