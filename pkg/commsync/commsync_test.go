@@ -91,10 +91,19 @@ func TestForceSettings(t *testing.T) {
 	}
 	bc := &bridgeconfig.BridgeConfig{}
 	bc.CleanupOnLogout.Enabled = true
-	if !ForceNoLogoutCleanup(bc) || bc.CleanupOnLogout.Enabled || ForceNoLogoutCleanup(bc) {
-		t.Fatal("cleanup_on_logout is not forced off once")
+	bc.CleanupOnLogout.Manual.Private = bridgeconfig.CleanupActionDelete
+	bc.CleanupOnLogout.BadCredentials.Private = bridgeconfig.CleanupActionDelete
+	bc.CleanupOnLogout.BadCredentials.SharedHasUsers = bridgeconfig.CleanupActionKick
+	if !ForceKeepOnBadCredentials(bc) || ForceKeepOnBadCredentials(bc) {
+		t.Fatal("the bad_credentials actions are not forced to nothing once")
 	}
-	if ForceMessageStatusEvents(nil) || ForceNoLogoutCleanup(nil) {
+	if !bc.CleanupOnLogout.Enabled || bc.CleanupOnLogout.Manual.Private != bridgeconfig.CleanupActionDelete {
+		t.Fatal("the manual cleanup changed")
+	}
+	if bc.CleanupOnLogout.BadCredentials.Private != bridgeconfig.CleanupActionNothing || bc.CleanupOnLogout.BadCredentials.SharedHasUsers != bridgeconfig.CleanupActionNothing {
+		t.Fatal("a bad_credentials action is not nothing")
+	}
+	if ForceMessageStatusEvents(nil) || ForceKeepOnBadCredentials(nil) {
 		t.Fatal("a nil config changed")
 	}
 }
