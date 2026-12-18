@@ -30,12 +30,12 @@ import (
 // RoomWait is how long a pass waits for the rooms of new chats.
 const RoomWait = time.Minute
 
-// WaitForRooms keeps the chats that have a room. It waits up to wait for
-// the rooms that the chat list resync is still making. A chat that gets no
-// room is one that the bridge does not bridge; it is logged and left out.
+// WaitForRooms waits up to wait for the rooms that the chat list resync is
+// still making, and returns every chat. A chat that still has no room stays
+// in the pass: its read fails with ErrNoRoom, so the pass keeps it for the
+// next run and the watermark does not pass its messages.
 func WaitForRooms(ctx context.Context, bridge *bridgev2.Bridge, chats []Chat, wait time.Duration) ([]Chat, error) {
 	deadline := time.Now().Add(wait)
-	out := make([]Chat, 0, len(chats))
 	for _, chat := range chats {
 		for {
 			portal, err := bridge.GetExistingPortalByKey(ctx, chat.Key)
@@ -43,11 +43,10 @@ func WaitForRooms(ctx context.Context, bridge *bridgev2.Bridge, chats []Chat, wa
 				return nil, err
 			}
 			if portal != nil && portal.MXID != "" {
-				out = append(out, chat)
 				break
 			}
 			if time.Now().After(deadline) {
-				zerolog.Ctx(ctx).Warn().Str("portal_id", string(chat.Key.ID)).Msg("A changed chat has no room; the catch-up leaves it out")
+				zerolog.Ctx(ctx).Warn().Str("portal_id", string(chat.Key.ID)).Msg("A changed chat has no room yet; the catch-up tries it again in the next run")
 				break
 			}
 			select {
@@ -57,7 +56,7 @@ func WaitForRooms(ctx context.Context, bridge *bridgev2.Bridge, chats []Chat, wa
 			}
 		}
 	}
-	return out, nil
+	return chats, nil
 }
 
 // HasMessage is true when the bridge database holds a message.

@@ -47,6 +47,9 @@ var knownSites = map[string]string{
 	// Socket mode is the bot login. LoadUserLogin never makes a client for
 	// a token that is not a person's, so this line never runs.
 	"pkg/connector/client.go|sc.SocketMode = socketmode.New(": "unreachable: no bot login",
+	// The web API methods that slackgo lacks (the threads view of the
+	// catch-up): the link of the login.
+	"pkg/connector/commsync.go|s.commsync.api = commsync.NewLinkClient(link.Transport, slackHTTPTimeout, slackCheckRedirect)": "link",
 	// The sign-in: the link of the sign-in's credential.
 	"pkg/connector/login-cookie.go|client := makeSlackClient(&s.User.Log, commsync.LinkTransport(gatewayURL, linkLogin), token, cookieToken, \"\")": "link",
 	// The email and app flows are off (GetLoginFlows); their clients refuse.

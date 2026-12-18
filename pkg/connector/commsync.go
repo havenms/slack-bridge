@@ -21,9 +21,12 @@ package connector
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -53,6 +56,9 @@ func init() {
 type commsyncState struct {
 	link     *commsync.Link
 	incoming *commsync.Incoming
+	// api calls the Slack web API methods that slackgo does not have
+	// (subscriptions.thread.getView), through the link of the login.
+	api *http.Client
 }
 
 // isPersonToken is true for the token of a person (a browser session or a
@@ -71,6 +77,7 @@ func (s *SlackConnector) linkOf(meta *slackid.UserLoginMetadata) *commsync.Link 
 // initCommSync makes the catch-up of a loaded login.
 func (s *SlackClient) initCommSync(link *commsync.Link) {
 	s.commsync.link = link
+	s.commsync.api = commsync.NewLinkClient(link.Transport, slackHTTPTimeout, slackCheckRedirect)
 	s.commsync.incoming = commsync.NewIncoming(slackCatchUp{s}, s.UserLogin.Log)
 }
 
@@ -183,6 +190,8 @@ func keepWatermark(ctx context.Context, br *bridgev2.Bridge, loginID networkid.U
 // slackChat is what the catch-up needs to page a Slack conversation.
 type slackChat struct {
 	channelID string
+	// err is the error of a chat that Slack refused at the list.
+	err error
 }
 
 // slackCatchUp is the catch-up source of a Slack login.
@@ -227,11 +236,43 @@ func catchUpError(err error) error {
 	if err == nil {
 		return nil
 	}
-	switch slackAPIErrorCode(err) {
-	case "invalid_auth", "not_authed", "token_revoked", "token_expired", "account_inactive":
+	if isSessionErrorCode(slackAPIErrorCode(err)) {
 		return fmt.Errorf("%w: %w", commsync.ErrSessionExpired, err)
 	}
 	return err
+}
+
+func isSessionErrorCode(code string) bool {
+	switch code {
+	case "invalid_auth", "not_authed", "token_revoked", "token_expired", "account_inactive":
+		return true
+	}
+	return false
+}
+
+// chatErrorCodes are the Slack answers that concern one conversation
+// only: it was deleted, the person left it, or Slack no longer lets the
+// person read it. Every other error concerns the whole login.
+var chatErrorCodes = map[string]bool{
+	"channel_not_found":       true,
+	"not_in_channel":          true,
+	"is_archived":             true,
+	"thread_not_found":        true,
+	"access_denied":           true,
+	"team_access_not_granted": true,
+}
+
+// chatError is catchUpError for a request about one chat. A Slack answer
+// that concerns that chat only is marked commsync.ErrChat, so one chat
+// that keeps failing never stops the catch-up of the others.
+func chatError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if chatErrorCodes[slackAPIErrorCode(err)] {
+		return fmt.Errorf("%w: %w", commsync.ErrChat, err)
+	}
+	return catchUpError(err)
 }
 
 // slackTimestamp is the time of a Slack ts ("1700000000.000100"), or zero.
@@ -272,7 +313,11 @@ func changedDMs(counts *slack.ClientCountsResponse, since time.Time) []slack.Cli
 
 // ChangedChats lists every direct message and group direct message with
 // activity since the watermark, from client.counts (the sidebar of the
-// Slack web app). It makes sure each one has a room.
+// Slack web app). It adds each one with a thread that has a reply since
+// the watermark, from the threads view (subscriptions.thread.getView),
+// however old the first message of the thread is. Slack puts a thread
+// reply only in the thread, so a page of the history never shows it. It
+// makes sure each chat has a room.
 func (c slackCatchUp) ChangedChats(ctx context.Context, since time.Time) ([]commsync.Chat, error) {
 	s := c.s
 	counts, err := s.Client.ClientCountsContext(ctx, &slack.ClientCountsParams{
@@ -283,16 +328,50 @@ func (c slackCatchUp) ChangedChats(ctx context.Context, since time.Time) ([]comm
 	if err != nil {
 		return nil, catchUpError(err)
 	}
-	var chats []commsync.Chat
+	threads, err := c.changedThreads(ctx, since)
+	if err != nil {
+		return nil, err
+	}
+	type changed struct {
+		id     string
+		latest time.Time
+	}
+	var list []changed
+	listed := map[string]bool{}
 	for _, cc := range changedDMs(counts, since) {
-		ch, err := s.fetchChatInfoWithCache(ctx, cc.ID, false)
+		listed[cc.ID] = true
+		list = append(list, changed{id: cc.ID, latest: slackTimestamp(cc.Latest)})
+	}
+	for _, th := range threads {
+		if !listed[th.channelID] {
+			listed[th.channelID] = true
+			list = append(list, changed{id: th.channelID, latest: th.latest})
+		}
+	}
+	roots := map[string][]networkid.MessageID{}
+	for _, th := range threads {
+		roots[th.channelID] = append(roots[th.channelID], slackid.MakeMessageID(s.TeamID, th.channelID, th.rootTS))
+	}
+	var chats []commsync.Chat
+	for _, cc := range list {
+		// counts lists direct messages only. A DM portal always has the
+		// login as its receiver.
+		key := slackid.MakePortalKey(s.TeamID, cc.id, s.UserLogin.ID, true)
+		ch, err := s.fetchChatInfoWithCache(ctx, cc.id, false)
 		if err != nil {
-			return nil, catchUpError(err)
+			if err = chatError(err); errors.Is(err, commsync.ErrChat) {
+				// Slack refused this one chat: the pass counts its failures
+				// and leaves it out after commsync.ChatFailureLimit runs.
+				chats = append(chats, commsync.Chat{Key: key, LastActivity: cc.latest, Data: &slackChat{channelID: cc.id, err: err}})
+				continue
+			}
+			return nil, err
 		} else if ch == nil || (!ch.IsIM && !ch.IsMpIM) {
+			// A thread of a channel: CommSync bridges direct messages only.
 			continue
 		}
 		s.addDMChannel(ch)
-		key := s.makePortalKey(ch)
+		key = s.makePortalKey(ch)
 		portal, err := s.Main.br.GetExistingPortalByKey(ctx, key)
 		if err != nil {
 			return nil, err
@@ -304,9 +383,134 @@ func (c slackCatchUp) ChangedChats(ctx context.Context, since time.Time) ([]comm
 				CreatePortal: true,
 			}, "", ch, false))
 		}
-		chats = append(chats, commsync.Chat{Key: key, LastActivity: slackTimestamp(cc.Latest), Data: &slackChat{channelID: cc.ID}})
+		chats = append(chats, commsync.Chat{Key: key, LastActivity: cc.latest, Threads: roots[cc.id], Data: &slackChat{channelID: cc.id}})
 	}
 	return commsync.WaitForRooms(ctx, s.Main.br, chats, commsync.RoomWait)
+}
+
+// changedThread is one followed thread with a reply since the watermark.
+type changedThread struct {
+	channelID string
+	rootTS    string
+	latest    time.Time
+}
+
+// threadsViewResponse is the answer of subscriptions.thread.getView: the
+// threads the person follows, newest reply first. It is the Threads view of
+// the Slack web app. Slack makes a person follow a thread that they started,
+// replied to, or were mentioned in.
+type threadsViewResponse struct {
+	slack.SlackResponse
+	Threads []struct {
+		RootMsg slack.Msg `json:"root_msg"`
+	} `json:"threads"`
+	HasMore bool `json:"has_more"`
+}
+
+// threadsViewPageSize is how many threads one page of the view reads.
+const threadsViewPageSize = 50
+
+// changedThreads lists every followed thread with a reply at or after
+// since, all pages. The view is a method of the Slack web app with no public
+// documentation. When Slack refuses it (an answer, not a network error),
+// the pass logs a warning and goes on with the history pages, so the
+// watermark still moves. KIT-NEEDS.md lists the live test.
+func (c slackCatchUp) changedThreads(ctx context.Context, since time.Time) ([]changedThread, error) {
+	meta := c.s.UserLogin.Metadata.(*slackid.UserLoginMetadata)
+	return followedThreadsSince(ctx, since, func(maxTS string) (*threadsViewResponse, error) {
+		values := url.Values{
+			"token":          {meta.Token},
+			"limit":          {strconv.Itoa(threadsViewPageSize)},
+			"org_wide_aware": {"true"},
+		}
+		if maxTS != "" {
+			values.Set("max_ts", maxTS)
+		}
+		return c.threadsView(ctx, meta, values)
+	})
+}
+
+// followedThreadsSince pages the threads view from the newest reply back to
+// since. fetch reads one page; maxTS is empty for the newest page.
+func followedThreadsSince(ctx context.Context, since time.Time, fetch func(maxTS string) (*threadsViewResponse, error)) ([]changedThread, error) {
+	var out []changedThread
+	seen := map[string]bool{}
+	maxTS := ""
+	for {
+		resp, err := fetch(maxTS)
+		if err != nil {
+			code := slackAPIErrorCode(err)
+			if isSessionErrorCode(code) {
+				return nil, catchUpError(err)
+			}
+			if code != "" && code != "ratelimited" {
+				zerolog.Ctx(ctx).Warn().Err(err).Msg("Slack refused the threads view; the catch-up reads the history pages only")
+				return out, nil
+			}
+			return nil, err
+		}
+		oldest := ""
+		reached := false
+		for _, th := range resp.Threads {
+			root := th.RootMsg
+			latest := slackTimestamp(root.LatestReply)
+			if latest.IsZero() {
+				continue
+			}
+			if oldest == "" || latest.Before(slackTimestamp(oldest)) {
+				oldest = root.LatestReply
+			}
+			if latest.Before(since) {
+				reached = true
+				continue
+			}
+			if root.Channel == "" || root.Timestamp == "" || seen[root.Channel+"/"+root.Timestamp] {
+				continue
+			}
+			seen[root.Channel+"/"+root.Timestamp] = true
+			out = append(out, changedThread{channelID: root.Channel, rootTS: root.Timestamp, latest: latest})
+		}
+		// The view is sorted by the newest reply: a thread older than the
+		// window means every later page is older too.
+		if reached || !resp.HasMore || oldest == "" || oldest == maxTS {
+			return out, nil
+		}
+		maxTS = oldest
+	}
+}
+
+// threadsView posts one page request of subscriptions.thread.getView, the
+// way slackgo posts a web API method: a form with the token, and the `d`
+// cookie marker that the computer replaces with the real cookie.
+func (c slackCatchUp) threadsView(ctx context.Context, meta *slackid.UserLoginMetadata, values url.Values) (*threadsViewResponse, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, slack.APIURL+"subscriptions.thread.getView", strings.NewReader(values.Encode()))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	if meta.CookieToken != "" {
+		req.AddCookie(&http.Cookie{Name: "d", Value: meta.CookieToken})
+	}
+	res, err := c.s.commsync.api.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer res.Body.Close()
+	if res.StatusCode == http.StatusTooManyRequests {
+		retry, _ := strconv.Atoi(res.Header.Get("Retry-After"))
+		return nil, &slack.RateLimitedError{RetryAfter: time.Duration(retry) * time.Second}
+	}
+	if res.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("subscriptions.thread.getView: HTTP %d", res.StatusCode)
+	}
+	var out threadsViewResponse
+	if err := json.NewDecoder(io.LimitReader(res.Body, 16<<20)).Decode(&out); err != nil {
+		return nil, fmt.Errorf("subscriptions.thread.getView: %w", err)
+	}
+	if err := out.Err(); err != nil {
+		return nil, err
+	}
+	return &out, nil
 }
 
 // catchUpPageSize is how many messages one page reads.
@@ -317,8 +521,8 @@ const catchUpPageSize = 200
 // pass window brings every reply of that window with it.
 func (c slackCatchUp) MessagesBefore(ctx context.Context, chat commsync.Chat, cursor string) (commsync.Page, error) {
 	s := c.s
-	portal, err := s.Main.br.GetExistingPortalByKey(ctx, chat.Key)
-	if err != nil || portal == nil {
+	portal, err := c.portalOf(ctx, chat)
+	if err != nil {
 		return commsync.Page{}, err
 	}
 	resp, err := s.FetchMessages(ctx, bridgev2.FetchMessagesParams{
@@ -327,7 +531,7 @@ func (c slackCatchUp) MessagesBefore(ctx context.Context, chat commsync.Chat, cu
 		Count:  catchUpPageSize,
 	})
 	if err != nil || resp == nil {
-		return commsync.Page{}, catchUpError(err)
+		return commsync.Page{}, chatError(err)
 	}
 	page := commsync.Page{HasMore: resp.HasMore, Next: string(resp.Cursor)}
 	since := c.Watermark().Add(-commsync.Overlap)
@@ -349,6 +553,7 @@ func (c slackCatchUp) MessagesBefore(ctx context.Context, chat commsync.Chat, cu
 			return commsync.Page{}, err
 		}
 		page.Messages = append(page.Messages, replies...)
+		page.Threads = append(page.Threads, bm.ID)
 	}
 	return page, nil
 }
@@ -374,7 +579,7 @@ func (c slackCatchUp) threadReplies(ctx context.Context, portal *bridgev2.Portal
 			Timestamp: threadTS,
 		})
 		if err != nil {
-			return nil, catchUpError(err)
+			return nil, chatError(err)
 		}
 		for idx := range resp.Messages {
 			msg := &resp.Messages[idx]
@@ -390,6 +595,32 @@ func (c slackCatchUp) threadReplies(ctx context.Context, portal *bridgev2.Portal
 		}
 		cursor = next
 	}
+}
+
+// ThreadMessages reads every reply of one thread at or after since. The
+// first message of the thread is older than every page that the pass read.
+func (c slackCatchUp) ThreadMessages(ctx context.Context, chat commsync.Chat, root networkid.MessageID, since time.Time) ([]commsync.Message, error) {
+	portal, err := c.portalOf(ctx, chat)
+	if err != nil {
+		return nil, err
+	}
+	return c.threadReplies(ctx, portal, root, since)
+}
+
+// portalOf is the portal of a chat with a room. A chat that Slack refused at
+// the list, or that has no room yet, fails with commsync.ErrChat.
+func (c slackCatchUp) portalOf(ctx context.Context, chat commsync.Chat) (*bridgev2.Portal, error) {
+	if data, ok := chat.Data.(*slackChat); ok && data.err != nil {
+		return nil, data.err
+	}
+	portal, err := c.s.Main.br.GetExistingPortalByKey(ctx, chat.Key)
+	if err != nil {
+		return nil, err
+	}
+	if portal == nil || portal.MXID == "" {
+		return nil, commsync.ErrNoRoom
+	}
+	return portal, nil
 }
 
 func (c slackCatchUp) Has(ctx context.Context, chat commsync.Chat, id networkid.MessageID) (bool, error) {

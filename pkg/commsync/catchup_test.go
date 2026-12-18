@@ -47,6 +47,10 @@ type fakeSlack struct {
 	health    int
 	block     chan struct{}
 	passes    int
+	// replies holds the replies of each thread, by its first message, oldest
+	// first. A reply is only in its thread, never on a page of the chat.
+	replies     map[networkid.PortalID]map[networkid.MessageID][]Message
+	threadReads map[networkid.MessageID]int
 }
 
 func newFakeSlack() *fakeSlack {
@@ -57,7 +61,50 @@ func newFakeSlack() *fakeSlack {
 		db:       map[networkid.MessageID]int{},
 		history:  map[networkid.MessageID]bool{},
 		ready:    true,
+
+		replies:     map[networkid.PortalID]map[networkid.MessageID][]Message{},
+		threadReads: map[networkid.MessageID]int{},
 	}
+}
+
+// reply adds a thread reply on Slack. Slack does not move the chat's
+// newest message for it; held says whether the bridge got it.
+func (f *fakeSlack) reply(chat networkid.PortalID, root, id string, at time.Time, held bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.replies[chat] == nil {
+		f.replies[chat] = map[networkid.MessageID][]Message{}
+	}
+	msg := Message{ID: networkid.MessageID(id), Timestamp: at}
+	f.replies[chat][networkid.MessageID(root)] = append(f.replies[chat][networkid.MessageID(root)], msg)
+	if held {
+		f.db[msg.ID]++
+	}
+}
+
+// threadsSince is the first message of each thread of a chat with a reply
+// at or after since. The caller holds f.mu.
+func (f *fakeSlack) threadsSince(chat networkid.PortalID, since time.Time) []networkid.MessageID {
+	var out []networkid.MessageID
+	for root, replies := range f.replies[chat] {
+		if len(replies) > 0 && !replies[len(replies)-1].Timestamp.Before(since) {
+			out = append(out, root)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+	return out
+}
+
+// repliesSince is the replies of one thread at or after since. The caller
+// holds f.mu.
+func (f *fakeSlack) repliesSince(chat networkid.PortalID, root networkid.MessageID, since time.Time) []Message {
+	var out []Message
+	for _, msg := range f.replies[chat][root] {
+		if !msg.Timestamp.Before(since) {
+			out = append(out, msg)
+		}
+	}
+	return out
 }
 
 // deliver adds a message on Slack; held says whether the bridge got it.
@@ -91,9 +138,17 @@ func (f *fakeSlack) ChangedChats(ctx context.Context, since time.Time) ([]Chat, 
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	var out []Chat
+	listed := map[networkid.PortalID]bool{}
 	for id, at := range f.activity {
 		if !at.Before(since) {
-			out = append(out, Chat{Key: networkid.PortalKey{ID: id}, LastActivity: at})
+			listed[id] = true
+			out = append(out, Chat{Key: networkid.PortalKey{ID: id}, LastActivity: at, Threads: f.threadsSince(id, since)})
+		}
+	}
+	// The threads view: a chat with only a thread reply since then.
+	for id := range f.replies {
+		if roots := f.threadsSince(id, since); !listed[id] && len(roots) > 0 {
+			out = append(out, Chat{Key: networkid.PortalKey{ID: id}, LastActivity: f.activity[id], Threads: roots})
 		}
 	}
 	// Slack lists conversations newest first.
@@ -125,7 +180,29 @@ func (f *fakeSlack) MessagesBefore(_ context.Context, chat Chat, cursor string) 
 	if page.HasMore {
 		page.Next = strconv.Itoa(to)
 	}
+	// As the connector does: a first message on the page brings the replies
+	// of its thread from the window.
+	since := f.watermark.Add(-Overlap)
+	for _, msg := range all[from:to] {
+		if replies := f.repliesSince(chat.Key.ID, msg.ID, since); len(replies) > 0 {
+			f.threadReads[msg.ID]++
+			page.Messages = append(page.Messages, replies...)
+			page.Threads = append(page.Threads, msg.ID)
+		}
+	}
 	return page, nil
+}
+
+func (f *fakeSlack) ThreadMessages(_ context.Context, chat Chat, root networkid.MessageID, since time.Time) ([]Message, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.threadReads[root]++
+	if f.failOn != nil {
+		if err := f.failOn(chat.Key.ID, "thread:"+string(root)); err != nil {
+			return nil, err
+		}
+	}
+	return f.repliesSince(chat.Key.ID, root, since), nil
 }
 
 func (f *fakeSlack) Has(_ context.Context, _ Chat, id networkid.MessageID) (bool, error) {
@@ -440,5 +517,218 @@ func TestLinkWatchWakesAndTriggers(t *testing.T) {
 	waitFor(t, func() bool { mu.Lock(); defer mu.Unlock(); return calls == 10 })
 	if RetryWait(3) != 8*time.Second || RetryWait(40) != 256*time.Second {
 		t.Fatal("retry wait")
+	}
+}
+
+// TestThreadReplyOnAnOldRoot: a reply arrives in a thread whose first
+// message is from before the watermark, and nothing else changes in the
+// chat. The pass reads that thread on its own and brings the reply once.
+func TestThreadReplyOnAnOldRoot(t *testing.T) {
+	noPace(t)
+	f := newFakeSlack()
+	c := &clock{now: time.Date(2026, 4, 1, 9, 0, 0, 0, time.UTC)}
+	in := newIncoming(f, c)
+	// A week of history in two chats, all held.
+	for i := 0; i < 30; i++ {
+		f.deliver(chatID(0), fmt.Sprintf("a-%d", i), c.get().Add(-time.Duration(7*24-i)*time.Hour), true)
+		f.deliver(chatID(1), fmt.Sprintf("b-%d", i), c.get().Add(-time.Duration(7*24-i)*time.Hour), true)
+	}
+	f.watermark = c.get()
+
+	// While the computer sleeps: a reply on a week-old first message in
+	// chat 0 (no new top-level message), and in chat 1 a new message that
+	// starts a thread with a reply.
+	c.add(2 * time.Hour)
+	f.reply(chatID(0), "a-3", "a-3-reply", c.get(), false)
+	f.deliver(chatID(1), "b-new", c.get().Add(time.Minute), false)
+	f.reply(chatID(1), "b-new", "b-new-reply", c.get().Add(2*time.Minute), false)
+	c.add(time.Hour)
+	passStart := c.get()
+
+	if err := in.Run(context.Background(), ReasonOnline); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []networkid.MessageID{"a-3-reply", "b-new", "b-new-reply"} {
+		if f.db[id] != 1 {
+			t.Errorf("%s: held %d times; want once", id, f.db[id])
+		}
+	}
+	// The thread on the page is read with its page only.
+	if f.threadReads["b-new"] != 1 || f.threadReads["a-3"] != 1 {
+		t.Fatalf("thread reads %v; want one each", f.threadReads)
+	}
+	if !f.Watermark().Equal(passStart) {
+		t.Fatalf("watermark %v; want %v", f.Watermark(), passStart)
+	}
+	// The next pass brings nothing twice.
+	c.add(time.Hour)
+	if err := in.Run(context.Background(), ReasonTimer); err != nil {
+		t.Fatal(err)
+	}
+	for id, n := range f.db {
+		if n != 1 {
+			t.Errorf("%s: held %d times", id, n)
+		}
+	}
+}
+
+// TestOneFailingChatNeverBlocksThePass: Slack refuses one chat every time
+// (a Slack Connect conversation that was disconnected). The other chats
+// arrive at once. The failing chat is tried in the next runs, then left
+// out with a health counter, and the watermark moves.
+func TestOneFailingChatNeverBlocksThePass(t *testing.T) {
+	noPace(t)
+	f := newFakeSlack()
+	c := &clock{now: time.Date(2026, 4, 1, 9, 0, 0, 0, time.UTC)}
+	in := newIncoming(f, c)
+	f.watermark = c.get()
+	c.add(time.Hour)
+	f.deliver(chatID(0), "gone-1", c.get(), false)
+	f.deliver(chatID(1), "ok-1", c.get(), false)
+	f.deliver(chatID(2), "ok-2", c.get(), false)
+	c.add(time.Hour)
+	refused := fmt.Errorf("%w: channel_not_found", ErrChat)
+	f.failOn = func(chat networkid.PortalID, _ string) error {
+		if chat == chatID(0) {
+			return refused
+		}
+		return nil
+	}
+	watermark := f.Watermark()
+	passStart := c.get()
+	for run := 1; run < ChatFailureLimit; run++ {
+		err := in.Run(context.Background(), ReasonTimer)
+		if !errors.Is(err, ErrChat) {
+			t.Fatalf("run %d: got %v; want the chat error", run, err)
+		}
+		if f.db["ok-1"] != 1 || f.db["ok-2"] != 1 {
+			t.Fatalf("run %d: the other chats did not arrive: %v", run, f.db)
+		}
+		if !f.Watermark().Equal(watermark) {
+			t.Fatalf("run %d: the watermark moved past a chat that failed", run)
+		}
+		if len(in.resume.chats) != 1 || in.resume.chats[0].Key.ID != chatID(0) {
+			t.Fatalf("run %d: kept %v; want the failing chat only", run, in.resume.chats)
+		}
+		c.add(RetrySoon)
+	}
+	// The last allowed failure: the pass leaves the chat out and finishes.
+	if err := in.Run(context.Background(), ReasonTimer); err != nil {
+		t.Fatal(err)
+	}
+	if !f.Watermark().Equal(passStart) || in.resume != nil {
+		t.Fatalf("watermark %v; want %v", f.Watermark(), passStart)
+	}
+	info, _ := in.Info()[IncomingStateKey].(map[string]any)
+	if info["skipped_chats"] != 1 || f.health == 0 {
+		t.Fatalf("info %v, health %d", in.Info(), f.health)
+	}
+	if f.passes != 1 {
+		t.Fatalf("listed %d times; the runs must go on with one list", f.passes)
+	}
+	for id, n := range f.db {
+		if n != 1 {
+			t.Errorf("%s: held %d times", id, n)
+		}
+	}
+}
+
+// TestALinkErrorKeepsEveryChat: an error of the whole login stops the pass
+// and keeps the failed chat with the rest. It never counts as a failure
+// of that chat.
+func TestALinkErrorKeepsEveryChat(t *testing.T) {
+	noPace(t)
+	f := newFakeSlack()
+	c := &clock{now: time.Date(2026, 4, 1, 9, 0, 0, 0, time.UTC)}
+	in := newIncoming(f, c)
+	f.watermark = c.get()
+	c.add(time.Hour)
+	for i := 0; i < 4; i++ {
+		f.deliver(chatID(i), fmt.Sprintf("m-%d", i), c.get().Add(time.Duration(i)*time.Minute), false)
+	}
+	c.add(time.Hour)
+	offline := true
+	f.failOn = func(chat networkid.PortalID, _ string) error {
+		if offline && chat == chatID(1) {
+			return &linktransport.Error{Code: linktransport.CodeDeviceOffline}
+		}
+		return nil
+	}
+	for run := 0; run < ChatFailureLimit+1; run++ {
+		if err := in.Run(context.Background(), ReasonOnline); !IsNotSentLinkError(err) {
+			t.Fatalf("got %v; want the link error", err)
+		}
+	}
+	offline = false
+	if err := in.Run(context.Background(), ReasonOnline); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 4; i++ {
+		if id := networkid.MessageID(fmt.Sprintf("m-%d", i)); f.db[id] != 1 {
+			t.Errorf("%s: held %d times; want once", id, f.db[id])
+		}
+	}
+	if info := in.Info(); info != nil {
+		t.Fatalf("a link error left a chat out: %v", info)
+	}
+}
+
+// TestAChatWithNoRoomKeepsTheWatermark: a new chat has no room at the
+// first run (a cold bridge). The watermark waits until the room exists.
+func TestAChatWithNoRoomKeepsTheWatermark(t *testing.T) {
+	noPace(t)
+	f := newFakeSlack()
+	c := &clock{now: time.Date(2026, 4, 1, 9, 0, 0, 0, time.UTC)}
+	in := newIncoming(f, c)
+	f.watermark = c.get()
+	c.add(time.Hour)
+	f.deliver(chatID(5), "first", c.get(), false)
+	c.add(time.Hour)
+	noRoom := true
+	f.failOn = func(chat networkid.PortalID, _ string) error {
+		if noRoom {
+			return ErrNoRoom
+		}
+		return nil
+	}
+	if err := in.Run(context.Background(), ReasonOnline); !errors.Is(err, ErrNoRoom) {
+		t.Fatalf("got %v", err)
+	}
+	if !f.Watermark().Equal(c.get().Add(-2 * time.Hour)) {
+		t.Fatal("the watermark moved past a chat with no room")
+	}
+	noRoom = false
+	c.add(RetrySoon)
+	if err := in.Run(context.Background(), ReasonTimer); err != nil || f.db["first"] != 1 {
+		t.Fatalf("err %v, held %d", err, f.db["first"])
+	}
+}
+
+// TestAnOldUnfinishedPassListsAgain: a pass that has not finished after
+// ResumeMaxAge lists the chats again from the same watermark, so a chat
+// that changed in the meantime is not left for the next pass.
+func TestAnOldUnfinishedPassListsAgain(t *testing.T) {
+	noPace(t)
+	f := newFakeSlack()
+	c := &clock{now: time.Date(2026, 4, 1, 9, 0, 0, 0, time.UTC)}
+	in := newIncoming(f, c)
+	f.watermark = c.get()
+	c.add(time.Hour)
+	f.deliver(chatID(0), "a", c.get(), false)
+	c.add(time.Hour)
+	f.failOn = func(networkid.PortalID, string) error {
+		return &linktransport.Error{Code: linktransport.CodeDeviceOffline}
+	}
+	if err := in.Run(context.Background(), ReasonOnline); err == nil {
+		t.Fatal("want the link error")
+	}
+	c.add(ResumeMaxAge + time.Minute)
+	f.deliver(chatID(1), "b", c.get().Add(-5*time.Minute), false)
+	f.failOn = nil
+	if err := in.Run(context.Background(), ReasonOnline); err != nil {
+		t.Fatal(err)
+	}
+	if f.passes != 2 || f.db["a"] != 1 || f.db["b"] != 1 {
+		t.Fatalf("passes %d, held %v", f.passes, f.db)
 	}
 }

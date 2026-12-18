@@ -120,3 +120,117 @@ func TestClientWithNoLinkRefuses(t *testing.T) {
 		t.Fatal("the link is gone")
 	}
 }
+
+func TestChatErrorMarksOneChat(t *testing.T) {
+	for code, want := range map[string]string{
+		"channel_not_found": "chat",
+		"not_in_channel":    "chat",
+		"is_archived":       "chat",
+		"invalid_auth":      "session",
+		"token_revoked":     "session",
+		"internal_error":    "login",
+		"ratelimited":       "login",
+	} {
+		var err error = slack.SlackErrorResponse{Err: code}
+		if code == "ratelimited" {
+			err = &slack.RateLimitedError{RetryAfter: time.Second}
+		}
+		got := chatError(err)
+		switch want {
+		case "chat":
+			if !errors.Is(got, commsync.ErrChat) {
+				t.Errorf("%s: %v is not a chat error", code, got)
+			}
+		case "session":
+			if !errors.Is(got, commsync.ErrSessionExpired) || errors.Is(got, commsync.ErrChat) {
+				t.Errorf("%s: %v is not an expired session", code, got)
+			}
+		default:
+			if errors.Is(got, commsync.ErrChat) || errors.Is(got, commsync.ErrSessionExpired) {
+				t.Errorf("%s: %v must stop the pass", code, got)
+			}
+		}
+	}
+	if chatError(nil) != nil {
+		t.Fatal("nil")
+	}
+}
+
+// threadsPage is one page of the threads view, each thread as
+// channel/root ts/newest reply ts.
+func threadsPage(hasMore bool, threads ...[3]string) *threadsViewResponse {
+	resp := &threadsViewResponse{HasMore: hasMore}
+	resp.SlackResponse.Ok = true
+	for _, th := range threads {
+		var root struct {
+			RootMsg slack.Msg `json:"root_msg"`
+		}
+		root.RootMsg.Channel, root.RootMsg.Timestamp, root.RootMsg.LatestReply = th[0], th[1], th[2]
+		resp.Threads = append(resp.Threads, root)
+	}
+	return resp
+}
+
+func TestFollowedThreadsSincePagesToTheWindow(t *testing.T) {
+	since := time.Unix(1_700_000_000, 0)
+	pages := map[string]*threadsViewResponse{
+		"": threadsPage(true,
+			[3]string{"D1", "1690000000.000100", "1700000500.000100"}, // an old first message, a new reply
+			[3]string{"D2", "1699990000.000100", "1700000400.000100"},
+		),
+		"1700000400.000100": threadsPage(true,
+			[3]string{"D2", "1699990000.000100", "1700000400.000100"}, // repeated across pages
+			[3]string{"C9", "1699000000.000100", "1700000300.000100"}, // a channel: ChangedChats drops it
+			[3]string{"D3", "1699000000.000200", "1699999000.000100"}, // older than the window
+		),
+	}
+	var asked []string
+	got, err := followedThreadsSince(context.Background(), since, func(maxTS string) (*threadsViewResponse, error) {
+		asked = append(asked, maxTS)
+		page, ok := pages[maxTS]
+		if !ok {
+			t.Fatalf("unexpected page %q", maxTS)
+		}
+		return page, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(asked) != 2 {
+		t.Fatalf("asked %v; the second page reaches the window", asked)
+	}
+	var ids []string
+	for _, th := range got {
+		ids = append(ids, th.channelID+"/"+th.rootTS)
+	}
+	want := []string{"D1/1690000000.000100", "D2/1699990000.000100", "C9/1699000000.000100"}
+	if len(ids) != len(want) {
+		t.Fatalf("got %v; want %v", ids, want)
+	}
+	for i := range want {
+		if ids[i] != want[i] {
+			t.Fatalf("got %v; want %v", ids, want)
+		}
+	}
+}
+
+func TestFollowedThreadsSinceErrors(t *testing.T) {
+	since := time.Unix(1_700_000_000, 0)
+	fetchErr := func(err error) func(string) (*threadsViewResponse, error) {
+		return func(string) (*threadsViewResponse, error) { return nil, err }
+	}
+	// Slack refused the method: the pass goes on without it.
+	if got, err := followedThreadsSince(context.Background(), since, fetchErr(slack.SlackErrorResponse{Err: "unknown_method"})); err != nil || len(got) != 0 {
+		t.Fatalf("got %v, %v", got, err)
+	}
+	if _, err := followedThreadsSince(context.Background(), since, fetchErr(slack.SlackErrorResponse{Err: "invalid_auth"})); !errors.Is(err, commsync.ErrSessionExpired) {
+		t.Fatalf("got %v", err)
+	}
+	offline := errors.New("the link is down")
+	if _, err := followedThreadsSince(context.Background(), since, fetchErr(offline)); !errors.Is(err, offline) {
+		t.Fatalf("got %v", err)
+	}
+	if _, err := followedThreadsSince(context.Background(), since, fetchErr(&slack.RateLimitedError{RetryAfter: time.Second})); err == nil {
+		t.Fatal("a rate limit must stop the pass")
+	}
+}
